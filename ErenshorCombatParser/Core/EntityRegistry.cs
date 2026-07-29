@@ -28,7 +28,22 @@ namespace ErenshorCombatParser.Core
 
             int key = character.GetInstanceID();
             if (_cache.TryGetValue(key, out var existing))
+            {
+                // Re-resolve class name if it was null on first cache (timing issue —
+                // CharacterClass may not be populated yet when entity is first seen)
+                if (existing.ClassName == null && existing.Type != EntitySnapshot.EntityType.NPC)
+                {
+                    string cls = GetClassName(character);
+                    if (cls != null)
+                    {
+                        if (_classRemap.TryGetValue(cls, out var remapped))
+                            cls = remapped;
+                        existing.ClassName = cls;
+                        CombatEventBus.EmitEntity(existing);
+                    }
+                }
                 return existing;
+            }
 
             var snapshot = BuildSnapshot(character);
             _cache[key] = snapshot;

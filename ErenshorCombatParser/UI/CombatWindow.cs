@@ -356,7 +356,6 @@ namespace ErenshorCombatParser.UI
             _dmgByTarget.Clear();
             _healDone.Clear();
             _encStats.Clear();
-            _entities.Clear();
             _expanded.Clear();
             _firstTimestamp = long.MaxValue;
             _lastTimestamp = 0;

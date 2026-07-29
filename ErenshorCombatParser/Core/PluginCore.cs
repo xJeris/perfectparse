@@ -17,7 +17,7 @@ namespace ErenshorCombatParser.Core
     {
         public const string PluginGUID = "com.erenshor.perfectparse";
         public const string PluginName = "PerfectParse";
-        public const string PluginVersion = "0.4.8";
+        public const string PluginVersion = "0.4.9";
 
         private readonly PluginConfig _config;
         private Harmony _harmony;
