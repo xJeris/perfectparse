@@ -62,6 +62,7 @@ const ENCOUNTERS = ");
   --void: #c084fc;
   --poison: #4ade80;
   --heal: #4ade80;
+  --song: #e879f9;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
@@ -152,6 +153,7 @@ tr:hover { background: var(--surface); }
 .dmg-elem { color: var(--elem); }
 .dmg-void { color: var(--void); }
 .dmg-poison { color: var(--poison); }
+.dmg-song { color: var(--song); }
 .dmg-heal { color: var(--heal); }
 .replay-controls {
   display: flex;
@@ -273,7 +275,7 @@ tr:hover { background: var(--surface); }
       <th>Character</th><th>Class</th>
       <th class=""num"">Total Dealt</th><th class=""num"">Total Taken</th>
       <th class=""num"">Phys Dealt</th><th class=""num"">Magic Dealt</th>
-      <th class=""num"">Elem Dealt</th><th class=""num"">Misses</th>
+      <th class=""num"">Elem Dealt</th><th class=""num"">Songs Dealt</th><th class=""num"">Misses</th>
       <th class=""num"">Resists</th><th>Top Attacker</th>
     </tr></thead>
     <tbody id=""dmgBody""></tbody>
@@ -288,6 +290,7 @@ tr:hover { background: var(--surface); }
       <th>Character</th><th>Class</th>
       <th class=""num"">Total Healed</th><th class=""num"">Heals Cast</th>
       <th class=""num"">HPS (Session)</th><th class=""num"">HPS (Encounter)</th>
+      <th class=""num"">Songs Healed</th>
       <th class=""num"">Overhealing</th><th class=""num"">Reso Casts</th><th class=""num"">Reso Healing</th><th>Top Spell</th>
     </tr></thead>
     <tbody id=""healBody""></tbody>
@@ -389,8 +392,29 @@ function fmtTime(ms) {
 }
 function dmgClass(t) {
   if (!t) return '';
-  const m = { Physical:'dmg-phys', Magic:'dmg-magic', Elemental:'dmg-elem', Void:'dmg-void', Poison:'dmg-poison' };
+  const m = { Physical:'dmg-phys', Magic:'dmg-magic', Elemental:'dmg-elem', Void:'dmg-void', Poison:'dmg-poison', Song:'dmg-song' };
   return m[t] || '';
+}
+// Songs are dealt as DamageType.Magic by the game, but PerfectParse breaks
+// them out into their own category (like Physical/Magic/Elemental) based on
+// the Source prefix, since players think of song damage as distinct from
+// spell/wand magic damage.
+function effectiveDmgType(source, dmgType) {
+  return (source || '').startsWith('Song:') ? 'Song' : (dmgType || 'Physical');
+}
+// Song sources may carry a pipe-delimited chord-name suffix identifying which
+// chord/note combo produced the hit, e.g. Song:Simple Song|Sonic Wave, Unsetting Sustain.
+// Splits into the ability-level name (used for top-level grouping) and the
+// chord combo (used for a nested sub-breakdown), stripping the suffix when absent.
+function songAbility(source) {
+  const s = source || '';
+  const bar = s.indexOf('|');
+  return bar >= 0 ? s.substring(0, bar) : s;
+}
+function songChord(source) {
+  const s = source || '';
+  const bar = s.indexOf('|');
+  return bar >= 0 ? s.substring(bar + 1) : null;
 }
 function escHtml(s) {
   if (!s) return '';
@@ -453,7 +477,9 @@ function aggregate(events) {
 
       if (ev.type === 'Damage' || ev.type === 'Finale' || ev.type === 'Reflect') {
         const amt = ev.final || 0;
-        const s = ev.source || 'Unknown';
+        const rawSrc = ev.source || 'Unknown';
+        const s = songAbility(rawSrc);
+        const chord = songChord(rawSrc);
         const isSelfDmg = s.startsWith('SelfDamage:') || s === 'Environmental';
         // Self/environmental damage: track in breakdown but exclude from DPS totals
         if (!isSelfDmg) {
@@ -461,14 +487,22 @@ function aggregate(events) {
           dmgDealt[src].hits++;
           if (ev.crit) dmgDealt[src].crits++;
         }
-        const dt = ev.dmgType || 'Physical';
+        const dt = effectiveDmgType(rawSrc, ev.dmgType);
         dmgDealt[src].byType[dt] = (dmgDealt[src].byType[dt] || 0) + amt;
         dmgDealt[src].bySource[s] = (dmgDealt[src].bySource[s] || 0) + amt;
         // Per-source detail: hits, crits, dmgType
-        if (!dmgDealt[src].sourceDetail[s]) dmgDealt[src].sourceDetail[s] = { total:0, hits:0, crits:0, dmgType:dt, selfDmg:isSelfDmg };
+        if (!dmgDealt[src].sourceDetail[s]) dmgDealt[src].sourceDetail[s] = { total:0, hits:0, crits:0, dmgType:dt, selfDmg:isSelfDmg, chordDetail:{} };
         dmgDealt[src].sourceDetail[s].total += amt;
         dmgDealt[src].sourceDetail[s].hits++;
         if (ev.crit) dmgDealt[src].sourceDetail[s].crits++;
+        // Chord/note sub-breakdown for song hits (which chords produced this song's damage)
+        if (chord) {
+          const cd = dmgDealt[src].sourceDetail[s].chordDetail;
+          if (!cd[chord]) cd[chord] = { total:0, hits:0, crits:0 };
+          cd[chord].total += amt;
+          cd[chord].hits++;
+          if (ev.crit) cd[chord].crits++;
+        }
         dmgTaken[tgt].total += amt;
         dmgTaken[tgt].hits++;
         // Per-attacker breakdown with full detail
@@ -477,10 +511,17 @@ function aggregate(events) {
         dmgTaken[tgt].byAttacker[src].hits++;
         if (ev.crit) dmgTaken[tgt].byAttacker[src].crits++;
         dmgTaken[tgt].byAttacker[src].byType[dt] = (dmgTaken[tgt].byAttacker[src].byType[dt] || 0) + amt;
-        if (!dmgTaken[tgt].byAttacker[src].sourceDetail[s]) dmgTaken[tgt].byAttacker[src].sourceDetail[s] = { total:0, hits:0, crits:0, dmgType:dt };
+        if (!dmgTaken[tgt].byAttacker[src].sourceDetail[s]) dmgTaken[tgt].byAttacker[src].sourceDetail[s] = { total:0, hits:0, crits:0, dmgType:dt, chordDetail:{} };
         dmgTaken[tgt].byAttacker[src].sourceDetail[s].total += amt;
         dmgTaken[tgt].byAttacker[src].sourceDetail[s].hits++;
         if (ev.crit) dmgTaken[tgt].byAttacker[src].sourceDetail[s].crits++;
+        if (chord) {
+          const atkCd = dmgTaken[tgt].byAttacker[src].sourceDetail[s].chordDetail;
+          if (!atkCd[chord]) atkCd[chord] = { total:0, hits:0, crits:0 };
+          atkCd[chord].total += amt;
+          atkCd[chord].hits++;
+          if (ev.crit) atkCd[chord].crits++;
+        }
         // Per-target outgoing breakdown
         if (!isSelfDmg) {
           if (!dmgDealtByTarget[src]) dmgDealtByTarget[src] = {};
@@ -489,10 +530,17 @@ function aggregate(events) {
           dmgDealtByTarget[src][tgt].hits++;
           if (ev.crit) dmgDealtByTarget[src][tgt].crits++;
           dmgDealtByTarget[src][tgt].byType[dt] = (dmgDealtByTarget[src][tgt].byType[dt] || 0) + amt;
-          if (!dmgDealtByTarget[src][tgt].sourceDetail[s]) dmgDealtByTarget[src][tgt].sourceDetail[s] = { total:0, hits:0, crits:0, dmgType:dt };
+          if (!dmgDealtByTarget[src][tgt].sourceDetail[s]) dmgDealtByTarget[src][tgt].sourceDetail[s] = { total:0, hits:0, crits:0, dmgType:dt, chordDetail:{} };
           dmgDealtByTarget[src][tgt].sourceDetail[s].total += amt;
           dmgDealtByTarget[src][tgt].sourceDetail[s].hits++;
           if (ev.crit) dmgDealtByTarget[src][tgt].sourceDetail[s].crits++;
+          if (chord) {
+            const outCd = dmgDealtByTarget[src][tgt].sourceDetail[s].chordDetail;
+            if (!outCd[chord]) outCd[chord] = { total:0, hits:0, crits:0 };
+            outCd[chord].total += amt;
+            outCd[chord].hits++;
+            if (ev.crit) outCd[chord].crits++;
+          }
         }
         if (ev.enc > 0 && !isSelfDmg) {
           encDmg[ev.enc] = (encDmg[ev.enc] || 0) + amt;
@@ -502,10 +550,17 @@ function aggregate(events) {
           encByEntity[ev.enc][src].hits++;
           if (ev.crit) encByEntity[ev.enc][src].crits++;
           encByEntity[ev.enc][src].byType[dt] = (encByEntity[ev.enc][src].byType[dt] || 0) + amt;
-          if (!encByEntity[ev.enc][src].sourceDetail[s]) encByEntity[ev.enc][src].sourceDetail[s] = { total:0, hits:0, crits:0, dmgType:dt };
+          if (!encByEntity[ev.enc][src].sourceDetail[s]) encByEntity[ev.enc][src].sourceDetail[s] = { total:0, hits:0, crits:0, dmgType:dt, chordDetail:{} };
           encByEntity[ev.enc][src].sourceDetail[s].total += amt;
           encByEntity[ev.enc][src].sourceDetail[s].hits++;
           if (ev.crit) encByEntity[ev.enc][src].sourceDetail[s].crits++;
+          if (chord) {
+            const encCd = encByEntity[ev.enc][src].sourceDetail[s].chordDetail;
+            if (!encCd[chord]) encCd[chord] = { total:0, hits:0, crits:0 };
+            encCd[chord].total += amt;
+            encCd[chord].hits++;
+            if (ev.crit) encCd[chord].crits++;
+          }
         }
       } else if (ev.type === 'Miss') {
         dmgDealt[src].misses++;
@@ -517,11 +572,15 @@ function aggregate(events) {
       if (ev.mana) continue;
       const src = ev.src || '??';
       const tgt = ev.tgt || '??';
-      if (!healDone[src]) healDone[src] = { total:0, overhealing:0, casts:0, resoCasts:0, resoHealing:0, resoOverhealing:0, bySpell:{}, spellDetail:{} };
+      if (!healDone[src]) healDone[src] = { total:0, overhealing:0, casts:0, resoCasts:0, resoHealing:0, resoOverhealing:0, songHealing:0, bySpell:{}, spellDetail:{} };
       if (!healRecv[tgt]) healRecv[tgt] = { total:0 };
       const amt = ev.actual || 0;
       const raw = ev.raw || 0;
       const isReso = !!ev.reso;
+      const rawSp = ev.spell || 'Unknown';
+      const sp = songAbility(rawSp);
+      const chord = songChord(rawSp);
+      const isSong = sp.startsWith('Song:');
       healDone[src].total += amt;
       healDone[src].overhealing += (raw - amt);
       healDone[src].casts++;
@@ -530,9 +589,9 @@ function aggregate(events) {
         healDone[src].resoHealing += amt;
         healDone[src].resoOverhealing += (raw - amt);
       }
-      const sp = ev.spell || 'Unknown';
+      if (isSong) healDone[src].songHealing += amt;
       healDone[src].bySpell[sp] = (healDone[src].bySpell[sp] || 0) + amt;
-      if (!healDone[src].spellDetail[sp]) healDone[src].spellDetail[sp] = { total:0, casts:0, overhealing:0, resoCasts:0, resoHealing:0, resoOverhealing:0 };
+      if (!healDone[src].spellDetail[sp]) healDone[src].spellDetail[sp] = { total:0, casts:0, overhealing:0, resoCasts:0, resoHealing:0, resoOverhealing:0, chordDetail:{} };
       healDone[src].spellDetail[sp].total += amt;
       healDone[src].spellDetail[sp].casts++;
       healDone[src].spellDetail[sp].overhealing += (raw - amt);
@@ -540,6 +599,13 @@ function aggregate(events) {
         healDone[src].spellDetail[sp].resoCasts++;
         healDone[src].spellDetail[sp].resoHealing += amt;
         healDone[src].spellDetail[sp].resoOverhealing += (raw - amt);
+      }
+      // Chord/note sub-breakdown for song heals (which chords produced this song's healing)
+      if (chord) {
+        const cd = healDone[src].spellDetail[sp].chordDetail;
+        if (!cd[chord]) cd[chord] = { total:0, casts:0 };
+        cd[chord].total += amt;
+        cd[chord].casts++;
       }
       healRecv[tgt].total += amt;
     }
@@ -604,10 +670,13 @@ function renderOverview(agg) {
     html += '</tr>';
     // Expandable detail: breakdown by source
     const sources = Object.entries(d.sourceDetail).sort((a,b) => b[1].total - a[1].total);
+    let si = 0;
     for (const [sName, sd] of sources) {
       const pctLabel = sd.selfDmg ? 'n/a' : (d.total > 0 ? (sd.total / d.total * 100).toFixed(1) + '%' : '0.0%');
-      html += '<tr class=""detail-row"" data-group=""' + gid + '"">';
-      html += '<td class=""' + dmgClass(sd.dmgType) + '"">' + sName + '</td>';
+      const chords = Object.entries(sd.chordDetail || {}).sort((a,b) => b[1].total - a[1].total);
+      const sgid = gid + '-s' + si++;
+      html += '<tr class=""detail-row' + (chords.length ? ' expandable' : '') + '"" data-group=""' + gid + '""' + (chords.length ? ' data-subgroup=""' + sgid + '""' : '') + '>';
+      html += '<td class=""' + dmgClass(sd.dmgType) + '"" style=""padding-left:36px"">' + sName + '</td>';
       html += '<td></td><td></td>';
       html += '<td class=""num"">' + fmt(sd.total) + ' (' + pctLabel + ')</td>';
       html += '<td></td><td></td>';
@@ -615,6 +684,19 @@ function renderOverview(agg) {
       html += '<td class=""num"">' + fmt(sd.crits) + '</td>';
       html += '<td></td>';
       html += '</tr>';
+      // Chord/note sub-breakdown (which chords contributed to this song ability)
+      for (const [cName, cd] of chords) {
+        const cPct = sd.total > 0 ? (cd.total / sd.total * 100).toFixed(1) : '0.0';
+        html += '<tr class=""detail-row"" data-group=""' + sgid + '"">';
+        html += '<td style=""padding-left:52px;color:var(--text-dim)"">' + cName + '</td>';
+        html += '<td></td><td></td>';
+        html += '<td class=""num"">' + fmt(cd.total) + ' (' + cPct + '%)</td>';
+        html += '<td></td><td></td>';
+        html += '<td class=""num"">' + fmt(cd.hits) + '</td>';
+        html += '<td></td>';
+        html += '<td></td>';
+        html += '</tr>';
+      }
     }
   }
   document.getElementById('overviewDmgBody').innerHTML = html;
@@ -646,6 +728,7 @@ function renderDamage(agg) {
     html += '<td class=""num ' + dmgClass('Physical') + '"">' + fmt(d.byType.Physical || 0) + '</td>';
     html += '<td class=""num ' + dmgClass('Magic') + '"">' + fmt(d.byType.Magic || 0) + '</td>';
     html += '<td class=""num ' + dmgClass('Elemental') + '"">' + fmt(d.byType.Elemental || 0) + '</td>';
+    html += '<td class=""num ' + dmgClass('Song') + '"">' + fmt(d.byType.Song || 0) + '</td>';
     html += '<td class=""num"">' + fmt(d.misses) + '</td>';
     html += '<td class=""num"">' + fmt(d.resists) + '</td>';
     const tkObj = agg.dmgTaken[id];
@@ -660,22 +743,38 @@ function renderDamage(agg) {
       html += '<td class=""' + dmgClass(dtName) + '"" style=""font-weight:bold"">' + dtName + '</td>';
       html += '<td></td>';
       html += '<td class=""num"">' + fmt(dtTotal) + ' (' + pct + '%)</td>';
-      html += '<td colspan=""7""></td></tr>';
+      html += '<td colspan=""8""></td></tr>';
       // Sources under this damage type
       const sourcesOfType = Object.entries(d.sourceDetail)
         .filter(([,sd]) => sd.dmgType === dtName)
         .sort((a,b) => b[1].total - a[1].total);
+      let si = 0;
       for (const [sName, sd] of sourcesOfType) {
         const sPctLabel = sd.selfDmg ? 'n/a' : (dtTotal > 0 ? (sd.total / dtTotal * 100).toFixed(1) + '%' : '0.0%');
-        html += '<tr class=""detail-row"" data-group=""' + gid + '"">';
+        const chords = Object.entries(sd.chordDetail || {}).sort((a,b) => b[1].total - a[1].total);
+        const sgid = gid + '-s' + si++;
+        html += '<tr class=""detail-row' + (chords.length ? ' expandable' : '') + '"" data-group=""' + gid + '""' + (chords.length ? ' data-subgroup=""' + sgid + '""' : '') + '>';
         html += '<td style=""padding-left:48px"">' + sName + '</td>';
         html += '<td></td>';
         html += '<td class=""num"">' + fmt(sd.total) + ' (' + sPctLabel + ')</td>';
-        html += '<td></td><td></td><td></td><td></td>';
+        html += '<td></td><td></td><td></td><td></td><td></td>';
         html += '<td class=""num"">' + fmt(sd.hits) + ' hits</td>';
         html += '<td class=""num"">' + fmt(sd.crits) + ' crits</td>';
         html += '<td></td>';
         html += '</tr>';
+        // Chord/note sub-breakdown (which chords contributed to this song ability)
+        for (const [cName, cd] of chords) {
+          const cPct = sd.total > 0 ? (cd.total / sd.total * 100).toFixed(1) : '0.0';
+          html += '<tr class=""detail-row"" data-group=""' + sgid + '"">';
+          html += '<td style=""padding-left:64px;color:var(--text-dim)"">' + cName + '</td>';
+          html += '<td></td>';
+          html += '<td class=""num"">' + fmt(cd.total) + ' (' + cPct + '%)</td>';
+          html += '<td></td><td></td><td></td><td></td><td></td>';
+          html += '<td class=""num"">' + fmt(cd.hits) + ' hits</td>';
+          html += '<td></td>';
+          html += '<td></td>';
+          html += '</tr>';
+        }
       }
     }
   }
@@ -702,6 +801,7 @@ function renderHealing(agg) {
     html += '<td class=""num"">' + fmt(h.casts) + '</td>';
     html += '<td class=""num"">' + fmtDps(sessionHps) + '</td>';
     html += '<td class=""num"">' + fmtDps(encHps) + '</td>';
+    html += '<td class=""num dmg-song"">' + fmt(h.songHealing) + '</td>';
     html += '<td class=""num"">' + fmt(h.overhealing) + (h.resoOverhealing > 0 ? ' <span style=""color:var(--accent)"">(' + fmt(h.resoOverhealing) + ' reso)</span>' : '') + '</td>';
     html += '<td class=""num"">' + fmt(h.resoCasts) + '</td>';
     html += '<td class=""num dmg-heal"">' + fmt(h.resoHealing) + '</td>';
@@ -709,21 +809,35 @@ function renderHealing(agg) {
     html += '</tr>';
     // Expandable: by spell
     const spells = Object.entries(h.spellDetail).sort((a,b) => b[1].total - a[1].total);
+    let si = 0;
     for (const [spName, sp] of spells) {
       const pct = h.total > 0 ? (sp.total / h.total * 100).toFixed(1) : '0.0';
       const resoInfo = sp.resoCasts > 0 ? fmt(sp.resoCasts) : '';
       const resoHealInfo = sp.resoCasts > 0 ? fmt(sp.resoHealing) : '';
-      html += '<tr class=""detail-row"" data-group=""' + gid + '"">';
-      html += '<td class=""dmg-heal"">' + spName + '</td>';
+      const chords = Object.entries(sp.chordDetail || {}).sort((a,b) => b[1].total - a[1].total);
+      const sgid = gid + '-s' + si++;
+      html += '<tr class=""detail-row' + (chords.length ? ' expandable' : '') + '"" data-group=""' + gid + '""' + (chords.length ? ' data-subgroup=""' + sgid + '""' : '') + '>';
+      html += '<td class=""dmg-heal"" style=""padding-left:36px"">' + spName + '</td>';
       html += '<td></td>';
       html += '<td class=""num"">' + fmt(sp.total) + ' (' + pct + '%)</td>';
       html += '<td class=""num"">' + fmt(sp.casts) + '</td>';
-      html += '<td></td><td></td>';
+      html += '<td></td><td></td><td></td>';
       html += '<td class=""num"">' + fmt(sp.overhealing) + (sp.resoOverhealing > 0 ? ' <span style=""color:var(--accent)"">(' + fmt(sp.resoOverhealing) + ' reso)</span>' : '') + '</td>';
       html += '<td class=""num"">' + resoInfo + '</td>';
       html += '<td class=""num dmg-heal"">' + resoHealInfo + '</td>';
       html += '<td></td>';
       html += '</tr>';
+      // Chord/note sub-breakdown (which chords contributed to this song's healing)
+      for (const [cName, cd] of chords) {
+        const cPct = sp.total > 0 ? (cd.total / sp.total * 100).toFixed(1) : '0.0';
+        html += '<tr class=""detail-row"" data-group=""' + sgid + '"">';
+        html += '<td style=""padding-left:52px;color:var(--text-dim)"">' + cName + '</td>';
+        html += '<td></td>';
+        html += '<td class=""num"">' + fmt(cd.total) + ' (' + cPct + '%)</td>';
+        html += '<td class=""num"">' + fmt(cd.casts) + '</td>';
+        html += '<td></td><td></td><td></td><td></td><td></td><td></td><td></td>';
+        html += '</tr>';
+      }
     }
   }
   document.getElementById('healBody').innerHTML = html;
@@ -744,9 +858,12 @@ function encCharBreakdown(cgid, ed) {
     const sourcesOfType = Object.entries(ed.sourceDetail || {})
       .filter(([,sd]) => sd.dmgType === dtName)
       .sort((a,b) => b[1].total - a[1].total);
+    let si = 0;
     for (const [sName, sd] of sourcesOfType) {
       const sPct = dtTotal > 0 ? (sd.total / dtTotal * 100).toFixed(1) : '0.0';
-      h += '<tr class=""detail-row"" data-group=""' + cgid + '"">';
+      const chords = Object.entries(sd.chordDetail || {}).sort((a,b) => b[1].total - a[1].total);
+      const sgid = cgid + '-s' + si++;
+      h += '<tr class=""detail-row' + (chords.length ? ' expandable' : '') + '"" data-group=""' + cgid + '""' + (chords.length ? ' data-subgroup=""' + sgid + '""' : '') + '>';
       h += '<td></td>';
       h += '<td style=""padding-left:56px"">' + sName + '</td>';
       h += '<td></td>';
@@ -755,6 +872,19 @@ function encCharBreakdown(cgid, ed) {
       h += '<td>' + fmt(sd.hits) + ' hits / ' + fmt(sd.crits) + ' crits</td>';
       h += '<td></td>';
       h += '</tr>';
+      // Chord/note sub-breakdown (which chords contributed to this song ability)
+      for (const [cName, cd] of chords) {
+        const cPct = sd.total > 0 ? (cd.total / sd.total * 100).toFixed(1) : '0.0';
+        h += '<tr class=""detail-row"" data-group=""' + sgid + '"">';
+        h += '<td></td>';
+        h += '<td style=""padding-left:76px;color:var(--text-dim)"">' + cName + '</td>';
+        h += '<td></td>';
+        h += '<td class=""num"">' + fmt(cd.total) + ' (' + cPct + '%)</td>';
+        h += '<td></td>';
+        h += '<td>' + fmt(cd.hits) + ' hits</td>';
+        h += '<td></td>';
+        h += '</tr>';
+      }
     }
   }
   return h;
@@ -892,15 +1022,29 @@ function targetBreakdown(cgid, data) {
     const sourcesOfType = Object.entries(data.sourceDetail || {})
       .filter(([,sd]) => sd.dmgType === dtName)
       .sort((a,b) => b[1].total - a[1].total);
+    let si = 0;
     for (const [sName, sd] of sourcesOfType) {
       const sPct = dtTotal > 0 ? (sd.total / dtTotal * 100).toFixed(1) : '0.0';
-      h += '<tr class=""detail-row"" data-group=""' + cgid + '"">';
+      const chords = Object.entries(sd.chordDetail || {}).sort((a,b) => b[1].total - a[1].total);
+      const sgid = cgid + '-s' + si++;
+      h += '<tr class=""detail-row' + (chords.length ? ' expandable' : '') + '"" data-group=""' + cgid + '""' + (chords.length ? ' data-subgroup=""' + sgid + '""' : '') + '>';
       h += '<td style=""padding-left:56px"">' + sName + '</td>';
       h += '<td></td>';
       h += '<td class=""num"">' + fmt(sd.total) + ' (' + sPct + '%)</td>';
       h += '<td>' + fmt(sd.hits) + ' hits / ' + fmt(sd.crits) + ' crits</td>';
       h += '<td></td>';
       h += '</tr>';
+      // Chord/note sub-breakdown (which chords contributed to this song ability)
+      for (const [cName, cd] of chords) {
+        const cPct = sd.total > 0 ? (cd.total / sd.total * 100).toFixed(1) : '0.0';
+        h += '<tr class=""detail-row"" data-group=""' + sgid + '"">';
+        h += '<td style=""padding-left:76px;color:var(--text-dim)"">' + cName + '</td>';
+        h += '<td></td>';
+        h += '<td class=""num"">' + fmt(cd.total) + ' (' + cPct + '%)</td>';
+        h += '<td>' + fmt(cd.hits) + ' hits</td>';
+        h += '<td></td>';
+        h += '</tr>';
+      }
     }
   }
   return h;

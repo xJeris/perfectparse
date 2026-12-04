@@ -39,6 +39,7 @@ namespace ErenshorCombatParser.UI
             public int ResoCasts;
             public long ResoHealing;
             public long ResoOverhealing;
+            public long SongHealing;
             public Dictionary<string, SpellDetail> BySpell = new Dictionary<string, SpellDetail>();
         }
 
@@ -118,6 +119,7 @@ namespace ErenshorCombatParser.UI
         private static readonly Color ColElem = new Color(0.984f, 0.573f, 0.235f);    // #fb923c
         private static readonly Color ColVoid = new Color(0.753f, 0.522f, 0.988f);    // #c084fc
         private static readonly Color ColPoison = new Color(0.290f, 0.871f, 0.502f);  // #4ade80
+        private static readonly Color ColSong = new Color(0.910f, 0.475f, 0.980f);    // #e879f9
         private static readonly Color ColHeal = new Color(0.290f, 0.871f, 0.502f);    // #4ade80
         private static readonly Color ColText = new Color(0.820f, 0.835f, 0.859f);    // #d1d5db
         private static readonly Color ColDim = new Color(0.522f, 0.541f, 0.576f);     // #858a93
@@ -153,6 +155,17 @@ namespace ErenshorCombatParser.UI
             _windowId = "com.erenshor.perfectparse.combatwindow".GetHashCode();
         }
 
+        // Song sources/spells may carry a "|<chord names>" suffix identifying which
+        // chord/note combo produced the hit (see ContextPatches.CommitBardSong_Prefix).
+        // The live window shows song totals only (no chord breakdown, unlike the HTML
+        // report), so strip the suffix to keep all of a song's hits on one row.
+        private static string SongAbility(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return source;
+            int bar = source.IndexOf('|');
+            return bar >= 0 ? source.Substring(0, bar) : source;
+        }
+
         // --- Event handlers (called from game thread) ---
 
         public void OnCombatEvent(CombatEvent evt)
@@ -170,9 +183,13 @@ namespace ErenshorCombatParser.UI
             if (evt.Type == "Damage" || evt.Type == "Finale" || evt.Type == "Reflect")
             {
                 int amt = evt.FinalAmount;
-                string source = evt.Source ?? "Unknown";
+                string rawSource = evt.Source ?? "Unknown";
+                string source = SongAbility(rawSource);
                 bool isSelfDmg = source.StartsWith("SelfDamage:") || source == "Environmental";
-                string dt = evt.DamageType ?? "Physical";
+                // Songs are dealt as DamageType.Magic by the game, but PerfectParse
+                // breaks them out into their own category (like Physical/Magic/
+                // Elemental) based on the Source prefix, matching the HTML report.
+                string dt = source.StartsWith("Song:") ? "Song" : (evt.DamageType ?? "Physical");
 
                 if (!isSelfDmg)
                 {
@@ -327,7 +344,8 @@ namespace ErenshorCombatParser.UI
                 h.ResoOverhealing += (raw - amt);
             }
 
-            string spell = evt.SpellName ?? "Unknown";
+            string spell = SongAbility(evt.SpellName ?? "Unknown");
+            if (spell.StartsWith("Song:")) h.SongHealing += amt;
             if (!h.BySpell.TryGetValue(spell, out var sp))
             {
                 sp = new SpellDetail();
@@ -399,6 +417,7 @@ namespace ErenshorCombatParser.UI
                 case "Elemental": return ColElem;
                 case "Void": return ColVoid;
                 case "Poison": return ColPoison;
+                case "Song": return ColSong;
                 default: return ColText;
             }
         }
@@ -754,6 +773,8 @@ namespace ErenshorCombatParser.UI
             GUILayout.Label("Magic", _headerStyle, GUILayout.Width(55));
             GUI.color = ColElem;
             GUILayout.Label("Elem", _headerStyle, GUILayout.Width(55));
+            GUI.color = ColSong;
+            GUILayout.Label("Songs", _headerStyle, GUILayout.Width(55));
             GUI.color = savedColor;
             GUILayout.Label("Miss", _headerStyle, GUILayout.Width(45));
             GUILayout.Label("Resist", _headerStyle, GUILayout.Width(45));
@@ -772,10 +793,11 @@ namespace ErenshorCombatParser.UI
                 string groupId = "dmg-" + kvp.Key;
                 bool isExpanded = _expanded.Contains(groupId);
 
-                long phys = 0, magic = 0, elem = 0;
+                long phys = 0, magic = 0, elem = 0, song = 0;
                 d.ByType.TryGetValue("Physical", out phys);
                 d.ByType.TryGetValue("Magic", out magic);
                 d.ByType.TryGetValue("Elemental", out elem);
+                d.ByType.TryGetValue("Song", out song);
 
                 long taken = 0;
                 string topAtk = "-";
@@ -801,6 +823,8 @@ namespace ErenshorCombatParser.UI
                 GUILayout.Label(FmtNum(magic), _rowStyle, GUILayout.Width(55));
                 GUI.color = ColElem;
                 GUILayout.Label(FmtNum(elem), _rowStyle, GUILayout.Width(55));
+                GUI.color = ColSong;
+                GUILayout.Label(FmtNum(song), _rowStyle, GUILayout.Width(55));
                 GUI.color = savedColor;
                 GUILayout.Label(d.Misses.ToString(), _rowStyle, GUILayout.Width(45));
                 GUILayout.Label(d.Resists.ToString(), _rowStyle, GUILayout.Width(45));
@@ -874,6 +898,9 @@ namespace ErenshorCombatParser.UI
             GUI.color = savedColor;
             GUILayout.Label("Casts", _headerStyle, GUILayout.Width(50));
             GUILayout.Label("HPS", _headerStyle, GUILayout.Width(60));
+            GUI.color = ColSong;
+            GUILayout.Label("Songs", _headerStyle, GUILayout.Width(70));
+            GUI.color = savedColor;
             GUILayout.Label("Overheal", _headerStyle, GUILayout.Width(100));
             GUI.color = ColAccent;
             GUILayout.Label("Reso", _headerStyle, GUILayout.Width(45));
@@ -913,6 +940,9 @@ namespace ErenshorCombatParser.UI
 
                 GUILayout.Label(h.Casts.ToString(), _rowStyle, GUILayout.Width(50));
                 GUILayout.Label(FmtDps(hps), _rowStyle, GUILayout.Width(60));
+                GUI.color = ColSong;
+                GUILayout.Label(FmtNum(h.SongHealing), _rowStyle, GUILayout.Width(70));
+                GUI.color = savedColor;
                 GUILayout.Label(ohLabel, _rowStyle, GUILayout.Width(100));
                 GUI.color = ColAccent;
                 GUILayout.Label(h.ResoCasts.ToString(), _rowStyle, GUILayout.Width(45));

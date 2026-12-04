@@ -17,7 +17,7 @@ namespace ErenshorCombatParser.Core
     {
         public const string PluginGUID = "com.erenshor.perfectparse";
         public const string PluginName = "PerfectParse";
-        public const string PluginVersion = "0.4.9";
+        public const string PluginVersion = "0.5.0";
 
         private readonly PluginConfig _config;
         private Harmony _harmony;
@@ -168,6 +168,7 @@ namespace ErenshorCombatParser.Core
             EntityRegistry.ClearReportEntities();
             CombatContext.Reset();
             ResonanceContext.Reset();
+            SongContext.Reset();
             Patches.DamagePatches.ClearState();
         }
 

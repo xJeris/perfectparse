@@ -82,6 +82,23 @@ namespace ErenshorCombatParser.Patches
         // Reusable queue pool to avoid allocations each tick
         private static readonly List<Queue<string>> _dotQueuePool = new List<Queue<string>>();
 
+        // Bard song DoT chords (e.g. "Unsetting Sustain") should be grouped under
+        // their song's name like their direct-hit counterparts, not shown as a
+        // separate top-level source — but the same chord can also be cast
+        // standalone (outside CommitBardSong), which must stay attributed to just
+        // the chord/note itself. Keyed by (target, effect Spell asset, owner) like
+        // _bleedSkillMap so concurrent/standalone applications of the same chord
+        // never cross-contaminate. Populated by the AddStatusEffect postfix using
+        // _pendingSongName (set by ContextPatches.CommitBardSong_Prefix, cleared by
+        // its postfix once the whole song cast is done); read by TickEffects_Prefix.
+        private static readonly Dictionary<BleedKey, string> _songDotNames = new Dictionary<BleedKey, string>();
+
+        // Per-caster pending song name, consumed once per AddStatusEffect call made
+        // from within CommitBardSong. Unlike _pendingBleedSkill (cleared after the
+        // first consuming call), this stays set for the whole song cast since
+        // CommitBardSong applies status effects to multiple targets in one call.
+        private static readonly Dictionary<Character, string> _pendingSongName = new Dictionary<Character, string>();
+
         // Last DamageMe result tracking — used by FinalePatches to compute
         // correct Finale amount by subtracting the wand hit that preceded it.
         private static Character _lastDmgTarget;
@@ -128,6 +145,8 @@ namespace ErenshorCombatParser.Patches
                 _dotQueuePool.Add(kvp.Value);
             }
             _dotQueues.Clear();
+            _songDotNames.Clear();
+            _pendingSongName.Clear();
         }
 
         public static void Apply(Harmony harmony)
@@ -216,7 +235,7 @@ namespace ErenshorCombatParser.Patches
 
             // TickEffects — DOT tick attribution
             var tickFx = typeof(Stats).GetMethod("TickEffects",
-                BindingFlags.NonPublic | BindingFlags.Instance);
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             if (tickFx != null)
             {
                 harmony.Patch(tickFx,
@@ -226,18 +245,6 @@ namespace ErenshorCombatParser.Patches
                         BindingFlags.Static | BindingFlags.NonPublic)));
             }
             else Log.Error("Could not find Stats.TickEffects");
-
-            // AddStatusEffect — capture originating skill name for bleed effects.
-            // 4-param overload (called by UseSkill.DoSkill with _specificCaster)
-            var addSE4 = typeof(Stats).GetMethod("AddStatusEffect",
-                BindingFlags.Public | BindingFlags.Instance,
-                null, new[] { typeof(Spell), typeof(bool), typeof(int), typeof(Character) }, null);
-            if (addSE4 != null)
-            {
-                harmony.Patch(addSE4,
-                    postfix: new HarmonyMethod(self.GetMethod("AddStatusEffect4_Postfix",
-                        BindingFlags.Static | BindingFlags.NonPublic)));
-            }
 
             // 5-param overload (with explicit duration)
             var addSE5 = typeof(Stats).GetMethod("AddStatusEffect",
@@ -249,6 +256,23 @@ namespace ErenshorCombatParser.Patches
                     postfix: new HarmonyMethod(self.GetMethod("AddStatusEffect5_Postfix",
                         BindingFlags.Static | BindingFlags.NonPublic)));
             }
+
+            // float-dmgBonus overload (Spell, bool, float, Character) — used by
+            // both UseSkill.DoSkill/DoSkillNoChecks (skill-applied bleeds/DoTs,
+            // passing 0f) and UseSkill.CommitBardSong (DoT chords, passing a
+            // computed bonus). The old (Spell, bool, int, Character) overload
+            // these used to be split across was removed by the game; both paths
+            // now collapse onto this one overload.
+            var addSEFloat = typeof(Stats).GetMethod("AddStatusEffect",
+                BindingFlags.Public | BindingFlags.Instance,
+                null, new[] { typeof(Spell), typeof(bool), typeof(float), typeof(Character) }, null);
+            if (addSEFloat != null)
+            {
+                harmony.Patch(addSEFloat,
+                    postfix: new HarmonyMethod(self.GetMethod("AddStatusEffectFloat_Postfix",
+                        BindingFlags.Static | BindingFlags.NonPublic)));
+            }
+            else Log.Error("Could not find Stats.AddStatusEffect(Spell, bool, float, Character)");
         }
 
         // ============================================================
@@ -282,7 +306,15 @@ namespace ErenshorCombatParser.Patches
                 // in the same frame (e.g. melee auto-attack crit followed by
                 // a backstab that shouldn't inherit it).
                 bool critOverride = CombatContext.ConsumeCrit(_attacker);
-                bool isCrit = _criticalHit || critOverride;
+                // Crit Backstab / Crit Double Backstab are separate 1.5x-multiplier
+                // procs (Rogue ascension) that set their own bools on UseSkill rather
+                // than going through isCriticalAttack(). Both are set immediately
+                // before this DamageMe call and reset to false at the top of their
+                // enclosing method, so reading them here reflects this specific hit.
+                var attackerSkills = _attacker != null ? _attacker.MySkills : null;
+                bool isBackstabCrit = attackerSkills != null
+                    && (attackerSkills.CritBackstab || attackerSkills.CritDoubleBackstab);
+                bool isCrit = _criticalHit || critOverride || isBackstabCrit;
 
                 // If we're inside TickEffects, attribute this damage to the DOT
                 // spell name instead of whatever CombatContext holds (which may
@@ -294,7 +326,7 @@ namespace ErenshorCombatParser.Patches
                     var dotKey = new DotKey { Attacker = _attacker, DmgType = _dmgType };
                     Queue<string> dotQueue;
                     if (_dotQueues.TryGetValue(dotKey, out dotQueue) && dotQueue.Count > 0)
-                        source = "Spell:" + dotQueue.Dequeue();
+                        source = dotQueue.Dequeue();
                 }
                 if (source == null)
                     source = CombatContext.Get(_attacker) ?? "Melee";
@@ -340,6 +372,15 @@ namespace ErenshorCombatParser.Patches
                 else return;
 
                 string source = CombatContext.Get(_attacker) ?? "Spell:Unknown";
+                // Inside a bard song cast, credit only the chords/notes that
+                // actually contribute damage on this specific call (target hit
+                // vs. AE tick use different chord subsets — see SongContext).
+                if (SongContext.Active && source.StartsWith("Song:"))
+                {
+                    string chords = SongContext.ConsumeMagicDamage();
+                    if (!string.IsNullOrEmpty(chords))
+                        source += "|" + chords;
+                }
 
                 CombatEventBus.EmitDamage(new CombatEvent
                 {
@@ -370,6 +411,28 @@ namespace ErenshorCombatParser.Patches
             if (caster != null && skillName != null)
             {
                 _pendingBleedSkill[caster] = skillName;
+            }
+        }
+
+        /// <summary>
+        /// Called from ContextPatches.CommitBardSong_Prefix/_Postfix to bracket the
+        /// AddStatusEffect calls CommitBardSong makes for DoT chords/notes, so the
+        /// AddStatusEffect postfix can record which song each application came from
+        /// (standalone chord casts leave this unset, so they keep their own name).
+        /// </summary>
+        public static void SetPendingSongName(Character caster, string songName)
+        {
+            if (caster != null && songName != null)
+            {
+                _pendingSongName[caster] = songName;
+            }
+        }
+
+        public static void ClearPendingSongName(Character caster)
+        {
+            if (caster != null)
+            {
+                _pendingSongName.Remove(caster);
             }
         }
 
@@ -407,14 +470,47 @@ namespace ErenshorCombatParser.Patches
             catch (Exception ex) { Log.Error("[BleedRecord] " + ex); }
         }
 
-        static void AddStatusEffect4_Postfix(Stats __instance, Spell spell, Character _specificCaster)
+        static void AddStatusEffect5_Postfix(Stats __instance, Spell spell, Character _specificCaster)
         {
             RecordBleedSkill(__instance, spell, _specificCaster);
         }
 
-        static void AddStatusEffect5_Postfix(Stats __instance, Spell spell, Character _specificCaster)
+        // The game collapsed the old (Spell, bool, int, Character) overload into
+        // this one — every DoSkill/DoSkillNoChecks bleed/DoT application (passing
+        // 0f for _dmgBonus) and every CommitBardSong chord application (passing a
+        // computed float bonus) now both resolve here. Run both the skill-bleed
+        // and the song-DoT recorders; each is independently guarded (bleed needs
+        // BleedDamagePercent > 0 and a pending skill name, song needs a pending
+        // song name) so they never cross-contaminate.
+        static void AddStatusEffectFloat_Postfix(Stats __instance, Spell spell, Character _specificCaster)
         {
             RecordBleedSkill(__instance, spell, _specificCaster);
+            RecordSongDot(__instance, spell, _specificCaster);
+        }
+
+        // CommitBardSong applies each DoT chord via the same float-dmgBonus
+        // overload as skill bleeds. Only records when _pendingSongName has an
+        // entry for this caster (set by ContextPatches.CommitBardSong_Prefix/
+        // _Postfix) — a standalone chord cast outside a song leaves no pending
+        // name, so it's correctly left unrecorded and keeps its own chord name
+        // in TickEffects_Prefix.
+        static void RecordSongDot(Stats __instance, Spell spell, Character _specificCaster)
+        {
+            try
+            {
+                if (spell == null || _specificCaster == null) return;
+                if (spell.TargetDamage <= 0 || spell.SpellDurationInTicks <= 1) return;
+
+                string songName;
+                if (!_pendingSongName.TryGetValue(_specificCaster, out songName)) return;
+
+                var target = __instance.Myself;
+                if (target == null) return;
+
+                var key = new BleedKey { Target = target, Effect = spell, Owner = _specificCaster };
+                _songDotNames[key] = songName;
+            }
+            catch (Exception ex) { Log.Error("[SongDotRecord] " + ex); }
         }
 
         // ============================================================
@@ -545,6 +641,23 @@ namespace ErenshorCombatParser.Patches
                 }
                 _dotQueues.Clear();
 
+                // Periodically prune stale entries from _songDotNames (at most once
+                // per frame) — same dead-Unity-object check as _bleedSkillMap.
+                int tickFrame = UnityEngine.Time.frameCount;
+                if (tickFrame != _bleedMapCleanupFrame && _songDotNames.Count > 16)
+                {
+                    _bleedMapCleanupFrame = tickFrame;
+                    _staleBleedKeys.Clear();
+                    foreach (var kvp in _songDotNames)
+                    {
+                        if (ReferenceEquals(kvp.Key.Target, null) || !kvp.Key.Target
+                            || ReferenceEquals(kvp.Key.Owner, null) || !kvp.Key.Owner)
+                            _staleBleedKeys.Add(kvp.Key);
+                    }
+                    for (int j = 0; j < _staleBleedKeys.Count; j++)
+                        _songDotNames.Remove(_staleBleedKeys[j]);
+                }
+
                 var effects = __instance.StatusEffects;
                 if (effects == null) return;
 
@@ -573,7 +686,26 @@ namespace ErenshorCombatParser.Patches
                             }
                             _dotQueues[key] = queue;
                         }
-                        queue.Enqueue(effect.SpellName ?? "Unknown");
+                        // Bard DOTs (e.g. Unsetting Sustain) should land in the Song
+                        // bucket like their direct-hit counterparts, not the generic
+                        // Spell bucket — same BardSong/Type check as ResolveSpell_Prefix.
+                        bool isBardDot = effect.BardSong
+                            || effect.Type == Spell.SpellType.SongDissonance
+                            || effect.Type == Spell.SpellType.SongInspiration;
+                        string songName;
+                        var songKey = new BleedKey { Target = _tickEffectsTarget, Effect = effect, Owner = attacker };
+                        if (isBardDot && _songDotNames.TryGetValue(songKey, out songName))
+                        {
+                            // Group under the song (e.g. "Simple Song"), with the
+                            // originating chord/note as a "|"-suffix detail, matching
+                            // the convention used for instant-hit song damage.
+                            queue.Enqueue("Song:" + songName + "|" + (effect.SpellName ?? "Unknown"));
+                        }
+                        else
+                        {
+                            string prefix = isBardDot ? "Song:" : "Spell:";
+                            queue.Enqueue(prefix + (effect.SpellName ?? "Unknown"));
+                        }
                     }
                 }
             }
@@ -618,9 +750,40 @@ namespace ErenshorCombatParser.Patches
         {
             try
             {
-                if (__result <= 0) return;
+                if (__result == 0) return;
 
                 var id = EntityRegistry.ResolveId(__instance);
+
+                // SpellVessel's InflictOnSelf branch calls this with
+                // -spell.CasterHealing: when CasterHealing > 0 (the spell heals
+                // its own caster rather than damaging them), _incDmg comes in
+                // negative and ReduceHP's CurrentHP -= _incDmg raises HP instead
+                // of lowering it. __result mirrors _incDmg's sign exactly (the
+                // method returns _incDmg verbatim), so a negative result here is
+                // unambiguously a self-heal, never self-damage, regardless of
+                // which caller produced it.
+                if (__result < 0)
+                {
+                    int healAmt = -__result;
+                    string spellName = CombatContext.Get(__instance) ?? "Unknown";
+                    int colon = spellName.IndexOf(':');
+                    if (colon >= 0) spellName = spellName.Substring(colon + 1);
+
+                    CombatEventBus.EmitHeal(new HealEvent
+                    {
+                        Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        Type = "HealSimple",
+                        SourceId = id,
+                        TargetId = id,
+                        SpellName = spellName,
+                        RawAmount = healAmt,
+                        ActualAmount = healAmt,
+                        Critical = false,
+                        IsMana = false
+                    }, __instance, __instance);
+                    return;
+                }
+
                 CombatEventBus.EmitDamage(new CombatEvent
                 {
                     Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),

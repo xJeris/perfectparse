@@ -67,10 +67,12 @@ namespace ErenshorCombatParser.Core
             var npc = c.MyNPC;
             if (npc == null) return false;
 
-            // Pets are always relevant (charmed or summoned by player)
-            if ((c.MyStats != null && c.MyStats.Charmed) ||
-                npc.SummonedByPlayer)
-                return true;
+            // Pets (charmed or summoned): relevant only if owned by the player
+            // or by a sim currently in the player's group/raid. SummonedByPlayer
+            // is true for ANY player-owned pet (including other, non-grouped
+            // sims' pets), so it can't be used alone — check the actual owner.
+            if ((c.MyStats != null && c.MyStats.Charmed) || npc.SummonedByPlayer)
+                return c.Master != null && IsRelevantEntity(c.Master);
 
             // Sim players: only relevant if in the player's group or raid
             if (npc.SimPlayer && npc.ThisSim != null)

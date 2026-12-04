@@ -16,6 +16,15 @@ namespace ErenshorCombatParser.Patches
         // Cached reflection accessor for SpellVessel.resonating (private field)
         private static FieldInfo _resonatingField;
 
+        // Bard song healer context. UseSkill.CommitBardSong resolves all of a
+        // song's healing synchronously (target heal, group heal, lifetap) via
+        // Stats.HealMe(int), which HealMe_Simple_Postfix otherwise assumes is
+        // always a self-heal. CommitBardSong_Prefix/Postfix bracket the call
+        // so the postfix can attribute source correctly for other-targeted
+        // song heals instead of crediting the recipient as their own healer.
+        private static Character _songCaster;
+        private static string _songName;
+
         public static void Apply(Harmony harmony)
         {
             var self = typeof(HealPatches);
@@ -73,7 +82,7 @@ namespace ErenshorCombatParser.Patches
             try
             {
                 var tickEffects = statsType.GetMethod("TickEffects",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 if (tickEffects != null)
                 {
                     harmony.Patch(tickEffects,
@@ -121,6 +130,28 @@ namespace ErenshorCombatParser.Patches
                 }
             }
             catch (Exception ex) { Log.Warning("ResolveSpell resonance patch failed: " + ex.Message); }
+
+            // ============================================================
+            // UseSkill.CommitBardSong — bard song healer context
+            // ============================================================
+            try
+            {
+                var commitBardSong = typeof(UseSkill).GetMethod("CommitBardSong",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (commitBardSong != null)
+                {
+                    harmony.Patch(commitBardSong,
+                        prefix: new HarmonyMethod(self.GetMethod(nameof(CommitBardSong_Prefix),
+                            BindingFlags.Static | BindingFlags.NonPublic)),
+                        postfix: new HarmonyMethod(self.GetMethod(nameof(CommitBardSong_Postfix),
+                            BindingFlags.Static | BindingFlags.NonPublic)));
+                }
+                else
+                {
+                    Log.Warning("UseSkill.CommitBardSong NOT FOUND — song healing will misattribute as self-heal");
+                }
+            }
+            catch (Exception ex) { Log.Warning("CommitBardSong patch failed: " + ex.Message); }
         }
 
         // ============================================================
@@ -220,26 +251,72 @@ namespace ErenshorCombatParser.Patches
                 int actualHealed = __instance.CurrentHP - __state.PreHP;
                 if (actualHealed <= 0) return; // no healing occurred
 
-                // HealMe(int) is a self-heal (lifesteal, lifetap, regen, etc.)
-                // so source = target
-                string entityId = __instance.Myself != null
-                    ? EntityRegistry.ResolveId(__instance.Myself)
-                    : null;
+                Character target = __instance.Myself;
+                string targetId = target != null ? EntityRegistry.ResolveId(target) : null;
+
+                // Inside UseSkill.CommitBardSong, HealMe(int) heals the song's
+                // target/group members, not the caster — attribute to the
+                // singer instead of assuming a self-heal.
+                Character source = _songCaster != null && !ReferenceEquals(_songCaster, target)
+                    ? _songCaster
+                    : target;
+                string sourceId = ReferenceEquals(source, target)
+                    ? targetId
+                    : EntityRegistry.ResolveId(source);
+                string spellName;
+                if (_songCaster != null)
+                {
+                    spellName = "Song:" + (_songName ?? "Unknown");
+                    // Credit only the chords/notes that actually contribute healing
+                    // on this specific call (target heal vs. group heal vs. lifetap
+                    // use different chord subsets — see SongContext).
+                    string chords = SongContext.ConsumeHeal();
+                    if (!string.IsNullOrEmpty(chords))
+                        spellName += "|" + chords;
+                }
+                else
+                {
+                    spellName = __state.SpellName ?? "Self Heal";
+                }
 
                 CombatEventBus.EmitHeal(new HealEvent
                 {
                     Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                     Type = "HealSimple",
-                    SourceId = entityId,
-                    TargetId = entityId,
-                    SpellName = __state.SpellName ?? "Self Heal",
+                    SourceId = sourceId,
+                    TargetId = targetId,
+                    SpellName = spellName,
                     RawAmount = _amt,
                     ActualAmount = actualHealed,
                     Critical = false,
                     IsMana = false
-                }, __instance.Myself, __instance.Myself);
+                }, source, target);
             }
             catch (Exception ex) { Log.Error("HealMe_Simple error: " + ex); }
+        }
+
+        // ============================================================
+        // UseSkill.CommitBardSong — brackets song healing so
+        // HealMe_Simple_Postfix can attribute other-targeted heals
+        // (target heal, group heal, lifetap) to the singer.
+        // ============================================================
+        static void CommitBardSong_Prefix(UseSkill __instance, BardSong _song)
+        {
+            try
+            {
+                if (_song == null || _song.songID == null) return;
+                var ch = __instance.GetComponent<Character>();
+                if (ch == null) return;
+                _songCaster = ch;
+                _songName = _song.songID.SkillName ?? "Song";
+            }
+            catch (Exception) { }
+        }
+
+        static void CommitBardSong_Postfix()
+        {
+            _songCaster = null;
+            _songName = null;
         }
 
         // ============================================================

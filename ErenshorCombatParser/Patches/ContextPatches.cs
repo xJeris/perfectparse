@@ -131,7 +131,18 @@ namespace ErenshorCombatParser.Patches
                     if (ch != null)
                     {
                         var spell = __instance.spell;
-                        CombatContext.Set(ch, "Spell:" + (spell.SpellName ?? "Unknown"));
+                        // Spell.BardSong is the dev-confirmed flag for bard chords/
+                        // notes, but it isn't consistently set on every bard spell
+                        // asset in practice — also fall back to the Type used by
+                        // BardSong.ProcessSong/Songbook to classify chords
+                        // (SongDissonance) and notes (SongInspiration). They can be
+                        // cast standalone (outside of CommitBardSong) via this same
+                        // ResolveSpell path, so route them into the Song bucket by
+                        // name instead of the generic Spell: bucket.
+                        bool isBardSpell = spell.BardSong
+                            || spell.Type == Spell.SpellType.SongDissonance
+                            || spell.Type == Spell.SpellType.SongInspiration;
+                        CombatContext.Set(ch, (isBardSpell ? "Song:" : "Spell:") + (spell.SpellName ?? "Unknown"));
                         // If this spell applies a bleed via StatusEffectToApply,
                         // stash the parent spell name for bleed attribution.
                         // Don't overwrite if DoSkill already set the skill name.
@@ -182,6 +193,86 @@ namespace ErenshorCombatParser.Patches
                 }
             }
             catch (Exception) { }
+        }
+
+        // ============================================================
+        // Bard song resolution (public method)
+        // CommitBardSong performs all song damage/heal/buff resolution in
+        // one synchronous call, but is never reached through DoSkill/
+        // ResolveSpell in the same frame — it fires from a delayed strum
+        // coroutine (LockInBardSong), a UI callback (CommitFromUI), or a
+        // periodic Hum pulse (UseSkill.Update). CombatContext would be
+        // stale or unset by the time it runs, so we set it fresh here,
+        // immediately before the damage/heal calls inside the method body.
+        // ============================================================
+        [HarmonyPatch(typeof(UseSkill), "CommitBardSong")]
+        [HarmonyPrefix]
+        static void CommitBardSong_Prefix(UseSkill __instance, BardSong _song)
+        {
+            try
+            {
+                if (_song == null || _song.songID == null) return;
+                var ch = __instance.GetComponent<Character>();
+                if (ch == null) return;
+                string songName = _song.songID.SkillName ?? "Unknown";
+                CombatContext.Set(ch, "Song:" + songName);
+
+                // DoT chords (e.g. "Unsetting Sustain") apply via AddStatusEffect
+                // inside this same method call and tick later through TickEffects.
+                // Bracket the call with the song's display name so DamagePatches'
+                // AddStatusEffect postfix can record which song each chord's
+                // application came from — a chord cast standalone (outside a song)
+                // leaves this unset and keeps its own name.
+                DamagePatches.SetPendingSongName(ch, songName);
+
+                // Replicate BardSong.ProcessSong's per-chord categorization so
+                // damage/heal events can credit only the chords that actually fed
+                // that specific number — a chord slotted for a buff/charm that
+                // contributes nothing to damage or healing on this cast should
+                // never show up on a damage/heal line. ProcessSong itself runs
+                // later in the method body (after totals are consumed by the
+                // DamageMe/HealMe calls we're attributing), so we build our own
+                // independent chord-name lists here from _song.Chords directly.
+                string targDmg = null, aeDmg = null, targHeal = null, groupHeal = null;
+                if (_song.Chords != null && _song.Chords.Count > 0)
+                {
+                    List<string> targDmgList = null, aeDmgList = null, targHealList = null, groupHealList = null;
+                    foreach (var chord in _song.Chords)
+                    {
+                        if (chord == null || string.IsNullOrEmpty(chord.SpellName)) continue;
+
+                        if (chord.TargetDamage > 0 && chord.SpellDurationInTicks <= 1)
+                        {
+                            if (chord.GroupEffect)
+                                (aeDmgList ?? (aeDmgList = new List<string>())).Add(chord.SpellName);
+                            else
+                                (targDmgList ?? (targDmgList = new List<string>())).Add(chord.SpellName);
+                        }
+                        if (chord.HP > 0)
+                        {
+                            if (chord.GroupEffect)
+                                (groupHealList ?? (groupHealList = new List<string>())).Add(chord.SpellName);
+                            else
+                                (targHealList ?? (targHealList = new List<string>())).Add(chord.SpellName);
+                        }
+                    }
+                    if (targDmgList != null) targDmg = string.Join(", ", targDmgList);
+                    if (aeDmgList != null) aeDmg = string.Join(", ", aeDmgList);
+                    if (targHealList != null) targHeal = string.Join(", ", targHealList);
+                    if (groupHealList != null) groupHeal = string.Join(", ", groupHealList);
+                }
+                SongContext.BeginSong(targDmg, aeDmg, targHeal, groupHeal, _song.baseLifetap > 0f);
+            }
+            catch (Exception) { }
+        }
+
+        [HarmonyPatch(typeof(UseSkill), "CommitBardSong")]
+        [HarmonyPostfix]
+        static void CommitBardSong_Postfix(UseSkill __instance)
+        {
+            SongContext.EndSong();
+            var ch = __instance.GetComponent<Character>();
+            DamagePatches.ClearPendingSongName(ch);
         }
 
         // ============================================================
